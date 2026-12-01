@@ -27,6 +27,7 @@ FastAPI App (app/main.py)
 backend/
 ├── Dockerfile                   # Cloud Run container (uvicorn on $PORT)
 ├── .dockerignore
+├── .gcloudignore                # Excludes .venv, .env, and caches from Cloud Build
 ├── requirements.txt             # Minimal Python dependencies (no DB drivers)
 ├── .env.example                 # Environment template
 ├── test_api.py                  # API verification script

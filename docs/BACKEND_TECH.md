@@ -16,6 +16,7 @@
 backend/
 ├── Dockerfile                  # Cloud Run container (python:3.12-slim + uvicorn on $PORT)
 ├── .dockerignore
+├── .gcloudignore               # Excludes .venv, .env, and caches from Cloud Build uploads
 ├── requirements.txt            # Minimal dependencies (no SQLAlchemy/Alembic/DB drivers)
 ├── .env.example                # Environment template
 ├── test_api.py                 # End-to-end API verification script
