@@ -141,7 +141,6 @@ valvix/
 │   ├── tsconfig.json
 │   └── vite.config.ts
 ├── docker-compose.yml
-├── .env.example
 ├── .gitignore
 └── IMPLEMENTATION_PLAN.md
 ```
