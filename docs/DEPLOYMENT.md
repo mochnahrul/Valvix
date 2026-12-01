@@ -1,8 +1,10 @@
-# Valvix — Production Deployment Guide
+# Valvix — Production Deployment Guide (Cloud Run + Vercel)
 
-A complete guide to deploying **Valvix** on a **free / low-cost** stack:
+A complete guide to deploying **Valvix** on a **free / near-zero-cost** stateless stack:
 - **Frontend**: **Vercel** (Free Hobby Plan)
-- **Backend + Database**: **GCP Compute Engine `e2-micro` VM** (Always Free Tier) with **SQLite (`valvix.db`)**, **systemd**, **Nginx**, and **Certbot (Let's Encrypt HTTPS)**.
+- **Backend**: **Google Cloud Run** (Stateless, scale-to-zero, **zero database** — uses in-memory TTL caches)
+
+Because Cloud Run scales to `0` instances when idle and has a generous free tier (2M requests/month, 180,000 vCPU-seconds/month), running Valvix without a VM or database keeps costs at **$0** for typical personal/portfolio traffic.
 
 ---
 
@@ -11,165 +13,63 @@ A complete guide to deploying **Valvix** on a **free / low-cost** stack:
 ```text
 Browser (HTTPS)
    │
-   ├──► https://valvix.vercel.app          (Vercel CDN - React/Vite)
+   ├──► https://your-app.vercel.app         (Vercel CDN - React/Vite)
    │         │
    │         ▼  (VITE_API_BASE_URL)
-   └──► https://api.yourdomain.com/api     (GCP VM - Nginx + Certbot SSL)
+   └──► https://valvix-backend-xxx.run.app/api  (GCP Cloud Run - Stateless FastAPI)
              │
-             ▼  proxy_pass http://127.0.0.1:8000
-        Uvicorn (FastAPI) ──► backend/valvix.db (SQLite WAL on Persistent Disk)
+             ├──► In-Memory TTL Caches (catalog, library, persona, guides)
+             ├──► Steam Web API & Storefront API
+             └──► Google Gemini 2.5 Flash API
 ```
 
 ---
 
-## Part 1: Deploy Backend to GCP VM (Ubuntu + Nginx + Certbot)
+## Part 1: Deploy Backend to GCP Cloud Run
 
-### 1. Create a VM in Google Cloud Console
-1. Go to **Compute Engine → VM Instances → Create Instance**.
-2. Select the **Always Free** configuration:
-   - **Region**: `us-west1` (Oregon), `us-central1` (Iowa), or `us-east1` (South Carolina)
-   - **Machine type**: `e2-micro` (2 vCPU shared, 1 GB RAM)
-   - **Boot disk**: **Ubuntu 24.04 LTS** (or 22.04 LTS), **Standard persistent disk**, **30 GB**
-   - **Firewall**: Check **Allow HTTP traffic** (`80`) and **Allow HTTPS traffic** (`443`).
-3. Point your domain/subdomain (e.g. `api.yourdomain.com`) to the VM's **External IP** using an **A Record** (if using Cloudflare, temporarily set the proxy status to *DNS Only* while running Certbot).
+### 1. Prerequisites
+- Google Cloud project with **Cloud Run API** and **Cloud Build API** enabled.
+- [Google Cloud CLI (`gcloud`)](https://cloud.google.com/sdk/docs/install) installed and authenticated (`gcloud auth login`), OR deploy directly via GitHub in the Cloud Run Console.
 
----
-
-### 2. Install Dependencies on the VM
-SSH into your VM and run:
-```bash
-sudo apt update && sudo apt upgrade -y
-sudo apt install -y python3 python3-venv python3-pip git nginx certbot python3-certbot-nginx
-```
-
-*(Optional, strongly recommended for 1 GB RAM VMs)*: Add **1 GB swap** so `pip install` never runs out of memory:
-```bash
-sudo fallocate -l 1G /swapfile
-sudo chmod 600 /swapfile
-sudo mkswap /swapfile
-sudo swapon /swapfile
-echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
-```
-
----
-
-### 3. Clone Repository & Set Up Backend
-```bash
-cd /var/www
-sudo git clone https://github.com/USERNAME/Valvix.git
-sudo chown -R $USER:$USER /var/www/Valvix
-
-cd /var/www/Valvix/backend
-python3 -m venv .venv
-source .venv/bin/activate
-pip install --upgrade pip
-pip install -r requirements.txt
-```
-
-Create `backend/.env`:
-```bash
-cp .env.example .env
-nano .env
-```
-Fill in your production configuration:
-```env
-DATABASE_URL=sqlite+aiosqlite:///./valvix.db
-STEAM_API_KEY=your_steam_web_api_key_here
-GEMINI_API_KEY=your_gemini_api_key_here
-FRONTEND_URL=https://your-project.vercel.app
-ENVIRONMENT=production
-```
-*(Note: You can update `FRONTEND_URL` after deploying to Vercel if you don't know your Vercel URL yet).*
-
----
-
-### 4. Create a `systemd` Service for Uvicorn
-Run the backend in the background and auto-restart on VM reboot:
+### 2. Option A — Deploy via `gcloud` CLI (Fastest)
+From the `backend/` directory:
 
 ```bash
-sudo nano /etc/systemd/system/valvix-backend.service
+cd backend
+gcloud run deploy valvix-backend \
+  --source . \
+  --region us-central1 \
+  --allow-unauthenticated \
+  --memory 512Mi \
+  --cpu 1 \
+  --min-instances 0 \
+  --max-instances 3 \
+  --set-env-vars "STEAM_API_KEY=your_steam_key,GEMINI_API_KEY=your_gemini_key,FRONTEND_URL=https://your-app.vercel.app,ENVIRONMENT=production"
 ```
-Paste the following configuration (adjust `User` if your VM username is not `ubuntu`):
-```ini
-[Unit]
-Description=Valvix FastAPI Backend
-After=network.target
 
-[Service]
-User=ubuntu
-Group=www-data
-WorkingDirectory=/var/www/Valvix/backend
-EnvironmentFile=/var/www/Valvix/backend/.env
-ExecStart=/var/www/Valvix/backend/.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 --proxy-headers --forwarded-allow-ips='*'
-Restart=always
-RestartSec=3
+Cloud Run automatically builds `backend/Dockerfile`, exposes HTTPS out of the box (no Nginx or Certbot needed!), and gives you a URL like:
+`https://valvix-backend-xxxxxxxxxx-uc.a.run.app`
 
-[Install]
-WantedBy=multi-user.target
-```
-*(The `--proxy-headers` flag is required so FastAPI reads `X-Forwarded-Proto: https` from Nginx during Steam OpenID redirects).*
-
-Enable and start the service:
+Verify health:
 ```bash
-sudo systemctl daemon-reload
-sudo systemctl enable valvix-backend
-sudo systemctl start valvix-backend
-sudo systemctl status valvix-backend
-```
-Verify the backend responds locally:
-```bash
-curl http://127.0.0.1:8000/health
+curl https://valvix-backend-xxxxxxxxxx-uc.a.run.app/health
 ```
 
----
-
-### 5. Configure Nginx Reverse Proxy
-Create the Nginx site configuration:
-```bash
-sudo nano /etc/nginx/sites-available/valvix
-```
-Paste the following (replace `api.yourdomain.com` with your domain):
-```nginx
-server {
-    listen 80;
-    server_name api.yourdomain.com;
-
-    location / {
-        proxy_pass http://127.0.0.1:8000;
-        proxy_http_version 1.1;
-
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_set_header X-Forwarded-Host $host;
-
-        # Generous timeouts for large Steam library syncs & Gemini AI calls
-        proxy_read_timeout 60s;
-        proxy_connect_timeout 15s;
-    }
-}
-```
-
-Enable the site and reload Nginx:
-```bash
-sudo ln -s /etc/nginx/sites-available/valvix /etc/nginx/sites-enabled/
-sudo nginx -t
-sudo systemctl reload nginx
-```
-
----
-
-### 6. Enable Free SSL/HTTPS with Certbot
-Run Certbot to automatically issue a Let's Encrypt SSL certificate and configure HTTP → HTTPS redirects:
-```bash
-sudo certbot --nginx -d api.yourdomain.com
-```
-Follow the prompts (enter email, agree to ToS). Verify automatic renewal:
-```bash
-sudo certbot renew --dry-run
-```
-Your backend is now live at `https://api.yourdomain.com/health`.
+### 3. Option B — Deploy via Google Cloud Console (UI)
+1. Open **Cloud Run → Create Service**.
+2. Choose **Continuously deploy from a repository (source or container)** → connect your GitHub repo **Valvix**.
+3. Under **Build Configuration**:
+   - **Branch**: `^main$`
+   - **Build Type**: **Dockerfile**
+   - **Source location**: `/backend/Dockerfile`
+4. Under **Authentication**: select **Allow unauthenticated invocations**.
+5. Under **Container(s), Volumes, Networking, Security → Variables & Secrets**, add:
+   - `STEAM_API_KEY`
+   - `GEMINI_API_KEY`
+   - `FRONTEND_URL` (e.g. `https://your-app.vercel.app`)
+   - `ENVIRONMENT` = `production`
+6. Set **Minimum instances = `0`** (scale to zero when idle) and **Memory = `512 MiB`**.
+7. Click **Create**.
 
 ---
 
@@ -182,37 +82,23 @@ Your backend is now live at `https://api.yourdomain.com/health`.
    - **Root Directory**: `frontend`
    - **Build Command**: `npm run build`
    - **Output Directory**: `dist`
-4. Add **Environment Variable**:
+4. Add **Environment Variable** (Type: **Config**):
    - **Name**: `VITE_API_BASE_URL`
-   - **Value**: `https://api.yourdomain.com/api`
+   - **Value**: `https://valvix-backend-xxxxxxxxxx-uc.a.run.app/api`
 5. Click **Deploy**.
 
 ### Sync Backend CORS Origin
-Once you have your Vercel URL (e.g. `https://valvix-hub.vercel.app`), ensure `backend/.env` on the VM has:
-```env
-FRONTEND_URL=https://valvix-hub.vercel.app
-```
-Then restart the backend service:
+Once you know your Vercel URL (e.g. `https://valvix-hub.vercel.app`), update `FRONTEND_URL` on Cloud Run:
 ```bash
-sudo systemctl restart valvix-backend
+gcloud run services update valvix-backend \
+  --region us-central1 \
+  --update-env-vars "FRONTEND_URL=https://valvix-hub.vercel.app"
 ```
+*(Remember: `FRONTEND_URL` must match the exact Vercel origin without extra paths).*
 
 ---
 
-## Part 3: Updating Code & Backing Up SQLite
-
-### Updating the Backend on the VM
-```bash
-cd /var/www/Valvix
-git pull origin main
-cd backend
-source .venv/bin/activate
-pip install -r requirements.txt
-sudo systemctl restart valvix-backend
-```
-
-### Backing Up SQLite (`valvix.db`)
-Because Valvix uses SQLite WAL mode, use `.backup` for safe online backups while the server is running:
-```bash
-sqlite3 /var/www/Valvix/backend/valvix.db ".backup '/home/ubuntu/valvix-backup-$(date +%F).db'"
-```
+## Part 3: Notes on Stateless Behavior
+- **Zero Database Maintenance**: No SQLite backups, migrations, or persistent disks needed.
+- **In-Memory Caching**: While a Cloud Run instance is warm, `catalog_cache` (7d), `library_cache` (10m), `persona_cache` (24h), and `guide_cache` (7d) serve repeat requests directly from RAM.
+- **Browser Persistence**: The frontend also persists the active profile and synced games in `localStorage` so returning users see their dashboard immediately even if Cloud Run cold-starts.

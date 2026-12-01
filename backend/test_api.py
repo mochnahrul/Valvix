@@ -1,14 +1,10 @@
 import asyncio
-import json
 from httpx import AsyncClient, ASGITransport
 from app.main import app
-from app.core.database import init_db
 
 
 async def run_tests():
-    print("1. Initializing database schema...")
-    await init_db()
-    print("Database tables initialized successfully.")
+    print("1. Initializing stateless FastAPI test client...")
 
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:

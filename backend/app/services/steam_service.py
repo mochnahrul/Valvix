@@ -4,15 +4,11 @@ import logging
 from datetime import datetime, timezone
 from typing import Optional, List, Dict, Any
 import httpx
-from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
 from app.core.config import settings
-from app.models.user import User
-from app.models.game import GameCatalog
-from app.models.library import UserLibrary
+from app.core.cache import catalog_cache, library_cache
 from app.schemas.steam import SteamGame, UserProfile
 from app.schemas.overview import LibraryOverview, SyncResponse
-from app.services.crawler import crawl_steam_app_details, parse_app_details
+from app.services.crawler import get_or_crawl_game
 
 logger = logging.getLogger(__name__)
 
@@ -329,21 +325,34 @@ async def fetch_player_achievements_batch(
     return results
 
 
-async def sync_user_library(identifier: str, session: AsyncSession) -> SyncResponse:
+async def sync_user_library(identifier: str, force_refresh: bool = True) -> SyncResponse:
     """
-    Full pipeline:
+    Stateless Steam sync pipeline (zero database):
     1. Resolve identifier to SteamID64
-    2. Fetch/update User profile
-    3. Fetch owned games
-    4. Fetch/crawl game catalog items
-    5. Update user_libraries relationship
-    6. Return SyncResponse
+    2. Optionally return warm library_cache hit if force_refresh=False
+    3. Fetch player summary, owned games, and achievement counts
+    4. Concurrently fetch/cache Storefront catalog metadata in catalog_cache
+    5. Store SyncResponse in library_cache and return
     """
     async with httpx.AsyncClient() as client:
         steam_id64 = await resolve_steam_identifier(identifier, client)
 
-        # Fetch player summary
-        summaries = await fetch_player_summaries([steam_id64], client)
+        if not force_refresh:
+            cached_sync = library_cache.get(steam_id64)
+            if isinstance(cached_sync, SyncResponse):
+                return SyncResponse(
+                    profile=cached_sync.profile,
+                    games=cached_sync.games,
+                    overview=cached_sync.overview,
+                    synced_at=cached_sync.synced_at,
+                    is_cached=True,
+                )
+
+        # Fetch player summary & owned games concurrently
+        summaries, owned_games_raw = await asyncio.gather(
+            fetch_player_summaries([steam_id64], client),
+            fetch_owned_games(steam_id64, client),
+        )
         p_data = summaries[0] if summaries else {}
 
         persona_name = p_data.get("personaname", f"Player_{steam_id64[-4:]}")
@@ -356,7 +365,6 @@ async def sync_user_library(identifier: str, session: AsyncSession) -> SyncRespo
         state = p_data.get("personastate", 0)
         status = "in-game" if currently_playing else ("online" if state > 0 else "offline")
 
-        # Format member since
         timecreated = p_data.get("timecreated")
         if timecreated:
             dt = datetime.fromtimestamp(timecreated, tz=timezone.utc)
@@ -364,192 +372,89 @@ async def sync_user_library(identifier: str, session: AsyncSession) -> SyncRespo
         else:
             member_since = "Steam Member"
 
-        # Check existing user
-        stmt_user = select(User).where(User.steam_id64 == steam_id64)
-        result_user = await session.execute(stmt_user)
-        user = result_user.scalar_one_or_none()
-
         now = datetime.now(timezone.utc)
-        if user:
-            user.persona_name = persona_name
-            user.avatar_url = avatar_url
-            user.profile_url = profile_url
-            user.real_name = real_name
-            user.country_code = country_code
-            user.status = status
-            user.currently_playing = currently_playing
-            user.last_synced_at = now
-        else:
-            user = User(
-                steam_id64=steam_id64,
-                persona_name=persona_name,
-                avatar_url=avatar_url,
-                profile_url=profile_url,
-                real_name=real_name,
-                country_code=country_code,
-                status=status,
-                currently_playing=currently_playing,
-                member_since=member_since,
-                last_synced_at=now,
-            )
-            session.add(user)
 
-        await session.commit()
-
-        # Fetch owned games
-        owned_games_raw = await fetch_owned_games(steam_id64, client)
-
-        # Batch fetch player achievements for games with playtime > 0
-        played_app_ids = [
-            g.get("appid")
-            for g in owned_games_raw
-            if g.get("playtime_forever", 0) > 0 and g.get("appid")
-        ]
-        ach_stats_map = await fetch_player_achievements_batch(steam_id64, played_app_ids, client)
-
-        # Batch process games: 1 SELECT for catalog + concurrent crawl for missing/stale + 1 SELECT for user_libraries
         valid_raw_games = [g for g in owned_games_raw if g.get("appid")]
-        all_app_ids = [g["appid"] for g in valid_raw_games]
+        played_app_ids = [
+            g["appid"]
+            for g in valid_raw_games
+            if g.get("playtime_forever", 0) > 0
+        ]
 
-        catalog_map: Dict[int, GameCatalog] = {}
-        existing_lib_map: Dict[int, UserLibrary] = {}
-
-        if all_app_ids:
-            cat_res = await session.execute(
-                select(GameCatalog).where(GameCatalog.app_id.in_(all_app_ids))
-            )
-            catalog_map = {c.app_id: c for c in cat_res.scalars().all()}
-
-            lib_res = await session.execute(
-                select(UserLibrary).where(
-                    UserLibrary.steam_id64 == steam_id64,
-                    UserLibrary.app_id.in_(all_app_ids),
-                )
-            )
-            existing_lib_map = {l.app_id: l for l in lib_res.scalars().all()}
-
-        # Determine which games need fresh storefront metadata
-        stale_or_missing: List[Dict[str, Any]] = []
-        for g_raw in valid_raw_games:
-            aid = g_raw["appid"]
-            existing = catalog_map.get(aid)
-            if existing and existing.metadata_fetched_at:
-                fetched_at = existing.metadata_fetched_at
-                if fetched_at.tzinfo is None:
-                    fetched_at = fetched_at.replace(tzinfo=timezone.utc)
-                if (now - fetched_at).days < 7:
-                    continue
-            stale_or_missing.append(g_raw)
-
-        # Crawl missing/stale games concurrently instead of sequentially
-        if stale_or_missing:
-            async def _crawl_one(g_raw: Dict[str, Any]):
-                aid = g_raw["appid"]
-                details = await crawl_steam_app_details(aid, client)
-                return aid, parse_app_details(aid, g_raw.get("name", ""), details)
-
-            crawled_results = await asyncio.gather(
-                *(_crawl_one(g) for g in stale_or_missing),
-                return_exceptions=True,
-            )
-            for item in crawled_results:
-                if isinstance(item, Exception):
-                    logger.warning(f"Concurrent crawl failed: {item}")
-                    continue
-                aid, parsed = item
-                existing = catalog_map.get(aid)
-                if existing:
-                    for key, value in parsed.items():
-                        setattr(existing, key, value)
-                else:
-                    new_cat = GameCatalog(**parsed)
-                    session.add(new_cat)
-                    catalog_map[aid] = new_cat
+        # Fetch player achievements and missing catalog metadata concurrently
+        ach_task = fetch_player_achievements_batch(steam_id64, played_app_ids, client)
+        catalog_tasks = [
+            get_or_crawl_game(g["appid"], g.get("name", ""), client)
+            for g in valid_raw_games
+        ]
+        ach_stats_map, *catalog_results = await asyncio.gather(
+            ach_task, *catalog_tasks, return_exceptions=True
+        )
+        if isinstance(ach_stats_map, Exception):
+            logger.warning(f"Batch achievements failed: {ach_stats_map}")
+            ach_stats_map = {}
 
         steam_games: List[SteamGame] = []
-        for g_raw in valid_raw_games:
-            app_id = g_raw["appid"]
-            game_entity = catalog_map.get(app_id)
-            if not game_entity:
+        for g_raw, cat_item in zip(valid_raw_games, catalog_results):
+            if isinstance(cat_item, Exception) or not isinstance(cat_item, dict):
                 continue
 
+            app_id = g_raw["appid"]
             playtime_forever = g_raw.get("playtime_forever", 0)
             playtime_2weeks = g_raw.get("playtime_2weeks", 0)
             rtime = g_raw.get("rtime_last_played", 0)
             last_played_iso = datetime.fromtimestamp(rtime, tz=timezone.utc).isoformat() if rtime > 0 else None
 
             ach_unlocked, ach_total = ach_stats_map.get(app_id, (0, 0))
-
-            lib_entry = existing_lib_map.get(app_id)
-            if lib_entry:
-                lib_entry.playtime_forever = playtime_forever
-                lib_entry.playtime_2weeks = playtime_2weeks
-                if ach_total > 0:
-                    lib_entry.achievements_unlocked = ach_unlocked
-                if rtime > 0:
-                    lib_entry.rtime_last_played = datetime.fromtimestamp(rtime, tz=timezone.utc)
-            else:
-                lib_entry = UserLibrary(
-                    steam_id64=steam_id64,
-                    app_id=app_id,
-                    playtime_forever=playtime_forever,
-                    playtime_2weeks=playtime_2weeks,
-                    achievements_unlocked=ach_unlocked if ach_total > 0 else 0,
-                    rtime_last_played=datetime.fromtimestamp(rtime, tz=timezone.utc) if rtime > 0 else None,
-                )
-                session.add(lib_entry)
-                existing_lib_map[app_id] = lib_entry
-
-            if ach_total > 0 and (game_entity.achievements_total == 0 or game_entity.achievements_total != ach_total):
-                game_entity.achievements_total = ach_total
+            if ach_total > 0:
+                cat_item["achievements_total"] = ach_total
+                catalog_cache.set(app_id, cat_item)
 
             steam_games.append(
                 SteamGame(
-                    app_id=game_entity.app_id,
-                    name=game_entity.name,
-                    header_image=game_entity.header_image,
-                    capsule_image=game_entity.capsule_image,
-                    poster_image=game_entity.poster_image,
-                    price_initial_idr=game_entity.price_initial_idr,
-                    price_final_idr=game_entity.price_final_idr,
-                    discount_percent=game_entity.discount_percent,
-                    is_free=game_entity.is_free,
+                    app_id=cat_item["app_id"],
+                    name=cat_item["name"],
+                    header_image=cat_item["header_image"],
+                    capsule_image=cat_item["capsule_image"],
+                    poster_image=cat_item["poster_image"],
+                    price_initial_idr=cat_item["price_initial_idr"],
+                    price_final_idr=cat_item["price_final_idr"],
+                    discount_percent=cat_item["discount_percent"],
+                    is_free=cat_item.get("is_free", False),
                     playtime_forever=playtime_forever,
                     playtime_2weeks=playtime_2weeks,
-                    genres=game_entity.genres or ["Game"],
-                    is_multiplayer=game_entity.is_multiplayer,
-                    is_coop=game_entity.is_coop,
-                    is_split_screen=game_entity.is_splitscreen,
-                    has_controller_support=game_entity.has_controller_support,
-                    achievements_total=ach_total if ach_total > 0 else game_entity.achievements_total,
-                    achievements_unlocked=ach_unlocked if ach_total > 0 else (lib_entry.achievements_unlocked if lib_entry else 0),
+                    genres=cat_item.get("genres") or ["Game"],
+                    is_multiplayer=cat_item.get("is_multiplayer", False),
+                    is_coop=cat_item.get("is_coop", False),
+                    is_split_screen=cat_item.get("is_splitscreen", False),
+                    has_controller_support=cat_item.get("has_controller_support", False),
+                    achievements_total=ach_total if ach_total > 0 else cat_item.get("achievements_total", 0),
+                    achievements_unlocked=ach_unlocked if ach_total > 0 else 0,
                     last_played=last_played_iso,
-                    estimated_completion_hours=game_entity.estimated_completion_hours,
                 )
             )
 
-        await session.commit()
-
-        # Compute Overview
         overview = calculate_overview(steam_games)
 
         profile_schema = UserProfile(
-            steam_id64=user.steam_id64,
-            vanity_url=identifier if not identifier.isdigit() else "",
-            persona_name=user.persona_name,
-            real_name=user.real_name,
-            avatar_url=user.avatar_url,
-            profile_url=user.profile_url,
-            status=user.status,
-            currently_playing=user.currently_playing,
-            member_since=user.member_since or "Steam Member",
-            country_code=user.country_code,
+            steam_id64=steam_id64,
+            vanity_url=identifier if not identifier.isdigit() and "steamcommunity.com" not in identifier else "",
+            persona_name=persona_name,
+            real_name=real_name,
+            avatar_url=avatar_url,
+            profile_url=profile_url,
+            status=status,
+            currently_playing=currently_playing,
+            member_since=member_since,
+            country_code=country_code,
         )
 
-        return SyncResponse(
+        sync_response = SyncResponse(
             profile=profile_schema,
             games=steam_games,
             overview=overview,
             synced_at=now.isoformat(),
             is_cached=False,
         )
+        library_cache.set(steam_id64, sync_response)
+        return sync_response

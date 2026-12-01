@@ -22,8 +22,8 @@ Designed with a calm, high-craft dark obsidian interface, Valvix supports **glob
 
 | Layer | Technologies |
 |---|---|
-| **Backend** | Python 3.11+, FastAPI, SQLAlchemy 2.0 (Async), `aiosqlite`, SQLite (WAL Mode), `httpx`, Pydantic v2 |
-| **Frontend** | React 18, TypeScript, Vite 5, Tailwind CSS, Framer Motion, Lucide React, `html-to-image` |
+| **Backend** | Python 3.12, FastAPI, Stateless In-Memory TTL Cache, `httpx`, Pydantic v2 (Cloud Run ready) |
+| **Frontend** | React 18, TypeScript, Vite 5, Tailwind CSS, Framer Motion, Lucide React, `html-to-image` (Vercel ready) |
 | **AI & External APIs** | Google Gemini 2.5 Flash (`google-genai`), Steam Web API, Steam Storefront API |
 
 ---
@@ -35,12 +35,11 @@ Valvix/
 ├── backend/
 │   ├── app/
 │   │   ├── api/                 # FastAPI routers (routes.py, auth.py)
-│   │   ├── core/                # Settings & async SQLite WAL engine
-│   │   ├── models/              # SQLAlchemy ORM models (User, GameCatalog, UserLibrary, AIPersona, AchievementGuide)
+│   │   ├── core/                # Settings & in-memory TTLCache (config.py, cache.py)
 │   │   ├── schemas/             # Pydantic v2 camelCase schemas
 │   │   └── services/            # Steam sync, Storefront crawler, Achievement & Gemini AI services
-│   ├── alembic/                 # Database migrations
-│   ├── requirements.txt         # Python dependencies
+│   ├── Dockerfile               # Cloud Run container image
+│   ├── requirements.txt         # Lightweight Python dependencies (zero DB)
 │   ├── test_api.py              # End-to-end backend API verification script
 │   └── README.md                # Backend quick reference
 ├── frontend/
@@ -83,7 +82,6 @@ copy .env.example .env
 
 Configure `backend/.env`:
 ```env
-DATABASE_URL=sqlite+aiosqlite:///./valvix.db
 STEAM_API_KEY=your_steam_web_api_key_here
 GEMINI_API_KEY=your_gemini_api_key_here
 FRONTEND_URL=http://localhost:5173

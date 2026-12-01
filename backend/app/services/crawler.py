@@ -3,29 +3,19 @@ import logging
 from datetime import datetime, timezone
 from typing import Optional, Dict, Any
 import httpx
-from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
-from app.models.game import GameCatalog
+from app.core.cache import catalog_cache
 
 logger = logging.getLogger(__name__)
 
 # Semaphore to limit concurrent Steam Store API requests
 STORE_SEMAPHORE = asyncio.Semaphore(4)
 
-# Track whether Steam Store network is reachable
-_NETWORK_AVAILABLE: Optional[bool] = None
-
 
 async def crawl_steam_app_details(app_id: int, client: httpx.AsyncClient) -> Optional[Dict[str, Any]]:
     """
     Crawls Steam Store API for a single app_id with cc=id (Indonesian Rupiah).
     Enforces concurrency semaphore, delay, and backoff on HTTP 429.
-    If network is offline/sandboxed, skips gracefully to avoid latency.
     """
-    global _NETWORK_AVAILABLE
-    if _NETWORK_AVAILABLE is False:
-        return None
-
     url = "https://store.steampowered.com/api/appdetails"
     params = {
         "appids": app_id,
@@ -61,12 +51,10 @@ async def crawl_steam_app_details(app_id: int, client: httpx.AsyncClient) -> Opt
                 if not app_data.get("success"):
                     return None
 
-                _NETWORK_AVAILABLE = True
                 return app_data.get("data", {})
 
             except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
                 logger.info(f"Steam Store network unreachable for app {app_id}: {exc}")
-                _NETWORK_AVAILABLE = False
                 return None
             except httpx.RequestError as exc:
                 logger.warning(f"Request error for app {app_id}: {exc}")
@@ -195,44 +183,19 @@ def parse_app_details(app_id: int, raw_name: str, data: Optional[Dict[str, Any]]
 
 
 async def get_or_crawl_game(
-    session: AsyncSession,
     app_id: int,
     raw_name: str,
     client: httpx.AsyncClient,
-    max_cache_age_days: int = 7
-) -> GameCatalog:
+) -> Dict[str, Any]:
     """
-    Retrieves GameCatalog from DB cache if present and fresh,
-    otherwise crawls Steam Store API, persists to DB, and returns the entity.
+    Retrieves game metadata from in-memory catalog_cache if present,
+    otherwise crawls Steam Store API, caches it, and returns the parsed dict.
     """
-    stmt = select(GameCatalog).where(GameCatalog.app_id == app_id)
-    result = await session.execute(stmt)
-    game = result.scalar_one_or_none()
+    cached = catalog_cache.get(app_id)
+    if cached is not None:
+        return cached
 
-    now = datetime.now(timezone.utc)
-    # Check if cache is still fresh
-    if game and game.metadata_fetched_at:
-        # Normalize timezone
-        fetched_at = game.metadata_fetched_at
-        if fetched_at.tzinfo is None:
-            fetched_at = fetched_at.replace(tzinfo=timezone.utc)
-        age_days = (now - fetched_at).total_days() if hasattr(now - fetched_at, "total_days") else (now - fetched_at).days
-        if age_days < max_cache_age_days:
-            return game
-
-    # Crawl fresh details
     details_data = await crawl_steam_app_details(app_id, client)
     parsed = parse_app_details(app_id, raw_name, details_data)
-
-    if game:
-        # Update existing record
-        for key, value in parsed.items():
-            setattr(game, key, value)
-    else:
-        # Insert new record
-        game = GameCatalog(**parsed)
-        session.add(game)
-
-    await session.commit()
-    await session.refresh(game)
-    return game
+    catalog_cache.set(app_id, parsed)
+    return parsed

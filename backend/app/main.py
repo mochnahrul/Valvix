@@ -1,25 +1,13 @@
-from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from app.core.config import settings
-from app.core.database import init_db
 from app.api.routes import router
 from app.api.auth import router as auth_router
 
-
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    # Startup: ensure tables exist
-    await init_db()
-    yield
-    # Shutdown
-
-
 app = FastAPI(
     title="Valvix API",
-    description="Steam Library Analytics, Co-op Matcher, and AI Persona Engine",
-    version="1.0.0",
-    lifespan=lifespan,
+    description="Stateless Steam Library Analytics, Co-op Matcher, and AI Persona Engine",
+    version="1.1.0",
 )
 
 # CORS setup (strip trailing slashes so exact origin matching works reliably in production)
@@ -46,6 +34,6 @@ async def health_check():
     return {
         "status": "healthy",
         "service": "valvix-backend",
-        "version": "1.0.0",
-        "database": settings.DATABASE_URL.split("://")[0],
+        "version": "1.1.0",
+        "storage": "stateless-in-memory",
     }

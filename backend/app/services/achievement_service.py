@@ -3,13 +3,8 @@ import logging
 from datetime import datetime, timezone
 from typing import List
 import httpx
-from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
 from app.core.config import settings
-from app.models.achievement import AchievementGuide
-from app.models.library import UserLibrary
-from app.models.game import GameCatalog
-from app.schemas.steam import GameAchievement, GameAchievementGuide
+from app.schemas.steam import GameAchievement
 
 logger = logging.getLogger(__name__)
 
@@ -148,12 +143,11 @@ CYBERPUNK_ACHIEVEMENTS_MOCK = [
 async def fetch_game_achievements(
     app_id: int,
     steam_id64: str,
-    session: AsyncSession,
     client: httpx.AsyncClient,
 ) -> List[GameAchievement]:
     """
     Fetches full achievement list for a game, merging schema names, icons, player unlock state,
-    global rarity percentages, and cached AI unlock guides.
+    and global rarity percentages.
     """
     achievements: List[GameAchievement] = []
 
@@ -184,28 +178,6 @@ async def fetch_game_achievements(
                 if not isinstance(player_res, Exception) and player_res.status_code == 200:
                     player_data = (player_res.json() or {}).get("playerstats", {}).get("achievements") or []
                     player_map = {p.get("apiname"): p for p in player_data}
-                    unlocked_count = sum(1 for p in player_data if p.get("achieved") == 1)
-
-                    # Persist actual unlocked achievement counts to user_libraries and catalog
-                    try:
-                        stmt_lib = select(UserLibrary).where(
-                            UserLibrary.steam_id64 == steam_id64,
-                            UserLibrary.app_id == app_id
-                        )
-                        lib_res = await session.execute(stmt_lib)
-                        lib_entry = lib_res.scalar_one_or_none()
-                        if lib_entry:
-                            lib_entry.achievements_unlocked = unlocked_count
-
-                        stmt_cat = select(GameCatalog).where(GameCatalog.app_id == app_id)
-                        cat_res = await session.execute(stmt_cat)
-                        cat_entry = cat_res.scalar_one_or_none()
-                        if cat_entry and len(schema_data) > 0:
-                            cat_entry.achievements_total = len(schema_data)
-
-                        await session.commit()
-                    except Exception as db_exc:
-                        logger.warning(f"Could not persist achievement counts to DB: {db_exc}")
 
                 rarity_map = {}
                 if not isinstance(global_res, Exception) and global_res.status_code == 200:

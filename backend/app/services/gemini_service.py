@@ -1,20 +1,14 @@
 import asyncio
-import uuid
 import hashlib
 import logging
 from datetime import datetime, timezone
 from typing import Optional, List, Dict, Any
-from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, delete
 
 from app.core.config import settings
-from app.models.user import User
-from app.models.game import GameCatalog
-from app.models.library import UserLibrary
-from app.models.achievement import AchievementGuide
-from app.models.persona import AIPersona
+from app.core.cache import catalog_cache, library_cache, persona_cache, guide_cache
 from app.schemas.steam import GameAchievementGuide
 from app.schemas.persona import AIPersonaData, AIPersonaLLMOutput, GenreDominance, TelemetrySnapshot
+from app.services.steam_service import sync_user_library
 
 logger = logging.getLogger(__name__)
 
@@ -48,36 +42,22 @@ async def get_or_generate_achievement_guide(
     achievement_api_name: str,
     name: str,
     description: str,
-    session: AsyncSession,
 ) -> GameAchievementGuide:
     """
-    Checks DB cache for an existing AI unlock guide. On cache miss, calls Google Gemini API
-    to generate structured steps and difficulty rating, persisting it in achievement_guides.
+    Checks in-memory guide_cache for an existing AI unlock guide. On cache miss,
+    calls Google Gemini API to generate structured steps and difficulty rating.
     """
-    # 1. Check database cache
-    stmt = select(AchievementGuide).where(
-        AchievementGuide.app_id == app_id,
-        AchievementGuide.achievement_api_name == achievement_api_name,
-    )
-    res = await session.execute(stmt)
-    cached = res.scalar_one_or_none()
-
-    if cached and cached.guide_summary and cached.guide_steps:
-        return GameAchievementGuide(
-            summary=cached.guide_summary,
-            steps=cached.guide_steps,
-            difficulty=cached.difficulty or "Medium",
-        )
+    cache_key = (app_id, achievement_api_name)
+    cached = guide_cache.get(cache_key)
+    if isinstance(cached, GameAchievementGuide):
+        return cached
 
     guide_result: Optional[GameAchievementGuide] = None
     is_ai_generated = False
 
-    # Look up game name for much better LLM context
-    cat_stmt = select(GameCatalog.name).where(GameCatalog.app_id == app_id)
-    cat_res = await session.execute(cat_stmt)
-    game_name = cat_res.scalar_one_or_none() or f"App {app_id}"
+    cat_item = catalog_cache.get(app_id)
+    game_name = cat_item.get("name") if isinstance(cat_item, dict) else f"App {app_id}"
 
-    # 2. Call Google Gemini if API Key is configured (offloaded to thread so event loop stays responsive)
     if settings.GEMINI_API_KEY:
         try:
             from google import genai
@@ -114,9 +94,7 @@ async def get_or_generate_achievement_guide(
         except Exception as exc:
             logger.warning(f"Gemini API call failed for achievement guide: {exc}")
 
-    # 3. High-quality contextual fallback if offline or no API key
     if not guide_result:
-        # Determine fallback difficulty based on description clues
         desc_lower = (description or "").lower()
         if any(w in desc_lower for w in ["honour", "tactician", "all", "100%", "without dying", "insane", "hard"]):
             diff = "Hard"
@@ -143,32 +121,9 @@ async def get_or_generate_achievement_guide(
             difficulty=diff,
         )
 
-    # 4. Save to achievement_guides database table only when AI generated (or no API key configured)
     if is_ai_generated or not settings.GEMINI_API_KEY:
-        now = datetime.now(timezone.utc)
-        if cached:
-            cached.name = name
-            cached.description = description
-            cached.guide_summary = guide_result.summary
-            cached.guide_steps = guide_result.steps
-            cached.difficulty = guide_result.difficulty
-            cached.updated_at = now
-        else:
-            new_guide = AchievementGuide(
-                app_id=app_id,
-                achievement_api_name=achievement_api_name,
-                name=name,
-                description=description,
-                icon_url="",
-                is_hidden=False,
-                guide_summary=guide_result.summary,
-                guide_steps=guide_result.steps,
-                difficulty=guide_result.difficulty,
-                updated_at=now,
-            )
-            session.add(new_guide)
+        guide_cache.set(cache_key, guide_result)
 
-        await session.commit()
     return guide_result
 
 
@@ -180,41 +135,33 @@ async def get_or_generate_persona(
     steam_id64: str,
     tone: str,
     force_refresh: bool,
-    session: AsyncSession,
     currency: str = "USD",
 ) -> AIPersonaData:
     """
-    Computes a SHA-256 telemetry hash. Checks DB cache. On miss or force_refresh,
-    generates a structured persona & roast via Google Gemini (gemini-2.5-flash).
+    Computes a SHA-256 telemetry hash from the user's cached (or freshly synced) library.
+    Checks in-memory persona_cache; on miss or force_refresh, generates a structured
+    persona & roast via Google Gemini (gemini-2.5-flash).
     """
     valid_tone = tone.lower() if tone.lower() in ["friendly", "playful", "brutal"] else "playful"
     valid_currency = currency.upper() if currency and currency.upper() in CURRENCY_CONFIG else "USD"
 
-    # Fetch user
-    u_stmt = select(User).where(User.steam_id64 == steam_id64)
-    u_res = await session.execute(u_stmt)
-    user = u_res.scalar_one_or_none()
-    user_name = user.persona_name if user else f"Player_{steam_id64[-4:]}"
+    sync_res = library_cache.get(steam_id64)
+    if sync_res is None:
+        sync_res = await sync_user_library(steam_id64, force_refresh=False)
 
-    # Fetch user's library and games
-    lib_stmt = (
-        select(UserLibrary, GameCatalog)
-        .join(GameCatalog, UserLibrary.app_id == GameCatalog.app_id)
-        .where(UserLibrary.steam_id64 == steam_id64)
-    )
-    lib_res = await session.execute(lib_stmt)
-    rows = lib_res.all()
+    user_name = sync_res.profile.persona_name if sync_res and sync_res.profile else f"Player_{steam_id64[-4:]}"
+    games = sync_res.games if sync_res else []
 
-    total_games = len(rows)
-    total_minutes = sum(lib.playtime_forever for lib, _ in rows)
+    total_games = len(games)
+    total_minutes = sum(g.playtime_forever for g in games)
     exact_hours = total_minutes / 60.0
     total_hours = round(exact_hours, 1)
 
-    unplayed_games = [g for lib, g in rows if lib.playtime_forever == 0]
+    unplayed_games = [g for g in games if g.playtime_forever == 0]
     unplayed_count = len(unplayed_games)
     unplayed_pct = round((unplayed_count / total_games * 100.0), 1) if total_games > 0 else 0.0
 
-    total_value_idr = sum((g.price_initial_idr or g.price_final_idr or 0) for _, g in rows)
+    total_value_idr = sum((g.price_initial_idr or g.price_final_idr or 0) for g in games)
     unplayed_value_idr = sum((g.price_initial_idr or g.price_final_idr or 0) for g in unplayed_games)
     avg_cost_per_hour = int(total_value_idr / max(1.0, exact_hours)) if total_minutes > 0 else 0
 
@@ -226,10 +173,9 @@ async def get_or_generate_persona(
         most_expensive_unplayed = None
         most_expensive_unplayed_str = "None (All games launched!)"
 
-    # Genre calculation
     genre_counts: Dict[str, int] = {}
-    for lib, g in rows:
-        if lib.playtime_forever > 0 and g.genres:
+    for g in games:
+        if g.playtime_forever > 0 and g.genres:
             for gn in g.genres:
                 genre_counts[gn] = genre_counts.get(gn, 0) + 1
 
@@ -245,25 +191,17 @@ async def get_or_generate_persona(
             GenreDominance(genre="Co-op / Multiplayer", percentage=50.0),
         ]
 
-    # Top played games
-    played_rows = sorted(rows, key=lambda pair: pair[0].playtime_forever, reverse=True)[:4]
-    top_games_str = ", ".join(f"{g.name} ({round(lib.playtime_forever / 60.0, 1)}h)" for lib, g in played_rows)
+    played_games = sorted(games, key=lambda g: g.playtime_forever, reverse=True)[:4]
+    top_games_str = ", ".join(f"{g.name} ({round(g.playtime_forever / 60.0, 1)}h)" for g in played_games)
 
-    # Compute SHA-256 telemetry hash (includes currency so prose matches active display currency)
     hash_payload = f"{steam_id64}:{valid_tone}:{valid_currency}:{total_games}:{total_hours}:{unplayed_count}:{top_games_str}"
     telemetry_hash = hashlib.sha256(hash_payload.encode()).hexdigest()
 
-    # Check cache if not forcing refresh
+    cache_key = (steam_id64, valid_tone, telemetry_hash)
     if not force_refresh:
-        cached_stmt = select(AIPersona).where(
-            AIPersona.steam_id64 == steam_id64,
-            AIPersona.tone == valid_tone,
-            AIPersona.library_hash == telemetry_hash,
-        )
-        cached_res = await session.execute(cached_stmt)
-        cached_persona = cached_res.scalar_one_or_none()
-        if cached_persona and cached_persona.persona_json:
-            return AIPersonaData.model_validate(cached_persona.persona_json)
+        cached_persona = persona_cache.get(cache_key)
+        if isinstance(cached_persona, AIPersonaData):
+            return cached_persona
 
     telemetry_snapshot = TelemetrySnapshot(
         total_games=total_games,
@@ -283,7 +221,6 @@ async def get_or_generate_persona(
     unplayed_value_fmt = _format_currency(unplayed_value_idr, valid_currency)
     avg_cph_fmt = _format_currency(avg_cost_per_hour, valid_currency)
 
-    # Call Gemini API if configured (offloaded to thread with lean AIPersonaLLMOutput schema)
     if settings.GEMINI_API_KEY:
         try:
             from google import genai
@@ -353,15 +290,14 @@ async def get_or_generate_persona(
         except Exception as exc:
             logger.warning(f"Gemini API call failed for persona generation: {exc}")
 
-    # Fallback to authentic tone variations if offline or no API key / quota exhausted
     if not persona_output:
-        top_played_game = played_rows[0][1].name if played_rows else "your favorite game"
-        top_played_hours = round(played_rows[0][0].playtime_forever / 60.0, 1) if played_rows else 0
-        second_played_game = played_rows[1][1].name if len(played_rows) > 1 else ""
-        second_played_hours = round(played_rows[1][0].playtime_forever / 60.0, 1) if len(played_rows) > 1 else 0
+        top_played_game = played_games[0].name if played_games else "your favorite game"
+        top_played_hours = round(played_games[0].playtime_forever / 60.0, 1) if played_games else 0
+        second_played_game = played_games[1].name if len(played_games) > 1 else ""
+        second_played_hours = round(played_games[1].playtime_forever / 60.0, 1) if len(played_games) > 1 else 0
         unplayed_game_name = most_expensive_unplayed.name if most_expensive_unplayed else "titles"
         unplayed_raw_price = (most_expensive_unplayed.price_initial_idr or most_expensive_unplayed.price_final_idr or 0) if most_expensive_unplayed else 0
-        unplayed_game_price = _format_currency(unplayed_raw_price, valid_currency) if most_expensive_unplayed else _format_currency(0, valid_currency)
+        unplayed_game_price = _format_currency(unplayed_raw_price, valid_currency)
 
         fallback_titles = {
             "friendly": (
@@ -442,26 +378,7 @@ async def get_or_generate_persona(
             generated_at=datetime.now(timezone.utc).isoformat(),
         )
 
-    # Persist or update in ai_personas DB table ONLY if AI generated (or no API key configured)
     if is_ai_generated or not settings.GEMINI_API_KEY:
-        now = datetime.now(timezone.utc)
-        del_stmt = delete(AIPersona).where(
-            AIPersona.steam_id64 == steam_id64,
-            AIPersona.tone == valid_tone,
-        )
-        await session.execute(del_stmt)
-
-        persona_row = AIPersona(
-            id=str(uuid.uuid4()),
-            steam_id64=steam_id64,
-            tone=valid_tone,
-            library_hash=telemetry_hash,
-            persona_json=persona_output.model_dump(by_alias=True),
-            created_at=now,
-        )
-        session.add(persona_row)
-        await session.commit()
-
-    return persona_output
+        persona_cache.set(cache_key, persona_output)
 
     return persona_output
