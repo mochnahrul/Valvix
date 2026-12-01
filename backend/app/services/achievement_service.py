@@ -4,7 +4,8 @@ from datetime import datetime, timezone
 from typing import List
 import httpx
 from app.core.config import settings
-from app.schemas.steam import GameAchievement
+from app.core.cache import guide_cache
+from app.schemas.steam import GameAchievement, GameAchievementGuide
 
 logger = logging.getLogger(__name__)
 
@@ -236,18 +237,10 @@ async def fetch_game_achievements(
                 for i in range(5)
             ]
 
-    # Query DB for cached AI Guides for these achievements
-    stmt = select(AchievementGuide).where(AchievementGuide.app_id == app_id)
-    res = await session.execute(stmt)
-    db_guides = {g.achievement_api_name: g for g in res.scalars().all()}
-
+    # Attach any cached AI Guides from in-memory guide_cache
     for ach in achievements:
-        if ach.id in db_guides:
-            g = db_guides[ach.id]
-            ach.ai_guide = GameAchievementGuide(
-                summary=g.guide_summary or "Community verified guide.",
-                steps=g.guide_steps or [],
-                difficulty=g.difficulty or "Medium",
-            )
+        cached_guide = guide_cache.get((app_id, ach.id))
+        if isinstance(cached_guide, GameAchievementGuide):
+            ach.ai_guide = cached_guide
 
     return achievements
