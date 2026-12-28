@@ -192,7 +192,7 @@ export function AppShell() {
           </div>
 
           <div className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-text-dim text-[11px] font-mono">
-            <span>Multi-Currency Store Valuation</span>
+            <span>Not affiliated with Valve</span>
             <span>•</span>
             <span>v0.1.0</span>
           </div>
